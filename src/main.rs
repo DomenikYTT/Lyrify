@@ -1835,7 +1835,7 @@ pub fn draw(r: &mut Renderer, cfg: &Config, lay: &Layout, clock: f32, since_tran
                 let pulse_rad = (base_rad * 1.12).max(10.0);
                 let d = (pulse_rad * 2.0).round().max(2.0) as usize;
                 let mask = r.glow_mask(d, core).clone();
-                let (px0, py0) = ((cx - d as f32 / 2.0 + off).round() as i32, (cy - d as f32 / 2.0 + off).round() as i32);
+                let (px0, py0) = ((cx - d as f32 / 2.0).round() as i32, (cy - d as f32 / 2.0).round() as i32);
                 for j in 0..d as i32 {
                     let py = py0 + j;
                     if py < 0 || py >= fh { continue; }
@@ -1923,15 +1923,55 @@ const GREEN: Color32 = Color32::from_rgb(0x3D, 0xDC, 0x97);
 const AMBER: Color32 = Color32::from_rgb(0xF5, 0xC4, 0x51);
 const RED: Color32 = Color32::from_rgb(0xFF, 0x7A, 0x88);
 
+const SIDEBAR_ORDER: &[(&str, i32)] = &[
+    ("overview", 1),
+    ("text", 2),
+    ("animations", 3),
+    ("appearance", 4),
+    ("behavior", 5),
+];
+
+
+
+
+const OVERVIEW_ORDER: &[(&str, i32)] = &[
+    ("now_playing", 1),
+    ("overlay", 2),
+    ("quick_access", 3),
+];
+
+const TEXT_ORDER: &[(&str, i32)] = &[
+    ("position", 1),
+    ("font", 2),
+    ("colors", 3),
+];
+
+const ANIMATIONS_ORDER: &[(&str, i32)] = &[
+    ("line_transition", 1),
+    ("letter_animation", 2),
+];
+
+
+
 // Appearance card order: smaller numbers appear first. Equal values keep source order.
 const APPEARANCE_ORDER: &[(&str, i32)] = &[
-    ("transparency", 1),
-    ("glow", 2),
+    ("glow", 1),
+    ("pulse", 2),
     ("outline", 3),
-    ("background", 4),
-    ("gradient", 5),
-    ("pulse", 6),
+    ("gradient", 4),
+    ("transparency", 5),
+    ("background", 6),
+    
 ];
+
+
+const BEHAVIOR_ORDER: &[(&str, i32)] = &[
+    ("hotkeys", 1),
+    ("playback", 2),
+    ("window", 3),
+];
+
+
 
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
@@ -2437,11 +2477,23 @@ impl eframe::App for SettingsApp {
             ui.label(RichText::new("♫  Lyrify").strong().size(18.0));
             ui.label(RichText::new("Settings").color(MUTED));
             ui.add_space(18.0);
-            for (page, name) in PAGES {
-                let sel = self.page == *page;
-                let text = RichText::new(*name).size(15.0);
+            let mut ordered_pages: Vec<(Page, &str, i32)> = PAGES.iter().map(|(page, name)| {
+                let key = match page {
+                    Page::Overview => "overview",
+                    Page::Text => "text",
+                    Page::Anim => "animations",
+                    Page::Look => "appearance",
+                    Page::Behavior => "behavior",
+                };
+                let order = SIDEBAR_ORDER.iter().find(|(k, _)| *k == key).map(|(_, n)| *n).unwrap_or(i32::MAX);
+                (*page, *name, order)
+            }).collect();
+            ordered_pages.sort_by_key(|(_, _, order)| *order);
+            for (page, name, _) in ordered_pages {
+                let sel = self.page == page;
+                let text = RichText::new(name).size(15.0);
                 if ui.add_sized([ui.available_width(), 34.0], egui::SelectableLabel::new(sel, text)).clicked() {
-                    self.page = *page;
+                    self.page = page;
                 }
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
