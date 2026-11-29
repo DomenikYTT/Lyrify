@@ -52,6 +52,12 @@ pub struct Config {
     pub gradient: bool,
     pub gradient_start: String,
     pub gradient_end: String,
+    pub pulse_on_kick: bool,
+    pub pulse_random_color: bool,
+    pub pulse_color: String,
+    pub pulse_strength: f32,
+    pub pulse_threshold_db: f32,
+    pub pulse_cooldown_ms: i32,
     pub hotkey_toggle: String,
     pub hotkey_settings: String,
     pub close_action: String,
@@ -101,6 +107,12 @@ impl Default for Config {
             gradient: false,
             gradient_start: "#00D4FF".into(),
             gradient_end: "#A855F7".into(),
+            pulse_on_kick: false,
+            pulse_random_color: false,
+            pulse_color: "#FFFFFF".into(),
+            pulse_strength: 50.0,
+            pulse_threshold_db: -18.0,
+            pulse_cooldown_ms: 180,
             hotkey_toggle: "f8".into(),
             hotkey_settings: "f9".into(),
             close_action: "minimize".into(),
@@ -169,6 +181,173 @@ pub fn blend(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
 }
 
 }
+
+/// Bass/Kick-Peak-Detektor: verarbeitet PCM-Samples, sobald eine Audioquelle sie liefert.
+/// Die eigentliche WASAPI-Loopback-Aufnahme ist separat anzubinden.
+mod audio_detect {
+    use std::time::{Duration, Instant};
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct AudioFrame {
+        pub level_db: f32,
+        pub bass_db: f32,
+        pub kick: bool,
+    }
+
+    pub struct BassKickDetector {
+        lowpass: f32,
+        prev_lowpass: f32,
+        sample_rate: f32,
+        threshold_db: f32,
+        cooldown: Duration,
+        last_kick: Instant,
+        baseline_db: f32,
+        baseline_initialized: bool,
+    }
+
+    impl BassKickDetector {
+        pub fn new(sample_rate: f32, threshold_db: f32, cooldown_ms: u32) -> Self {
+            Self {
+                lowpass: 0.0,
+                prev_lowpass: 0.0,
+                sample_rate: sample_rate.max(8000.0),
+                threshold_db,
+                cooldown: Duration::from_millis(cooldown_ms as u64),
+                last_kick: Instant::now() - Duration::from_secs(2),
+                baseline_db: -60.0,
+                baseline_initialized: false,
+            }
+        }
+
+        pub fn set_threshold(&mut self, threshold_db: f32) { self.threshold_db = threshold_db.clamp(-60.0, 0.0); }
+        pub fn set_cooldown(&mut self, ms: u32) { self.cooldown = Duration::from_millis(ms as u64); }
+
+        /// samples: mono/stereo bereits auf Mono gemischt. Bassbereich wird per Tiefpass angenähert.
+        pub fn process(&mut self, samples: &[f32]) -> AudioFrame {
+            if samples.is_empty() { return AudioFrame { level_db: -60.0, bass_db: -60.0, kick: false }; }
+            // Ein 150-Hz-Tiefpass lässt tiefe Impulse durch und dämpft Vocals/Hi-Hats.
+            let cutoff = 150.0_f32;
+            let rc = 1.0 / (2.0 * std::f32::consts::PI * cutoff);
+            let dt = 1.0 / self.sample_rate;
+            let alpha = dt / (rc + dt);
+            let mut total_sq = 0.0_f64;
+            let mut bass_sq = 0.0_f64;
+            for &sample in samples {
+                let x = sample.clamp(-1.0, 1.0);
+                self.lowpass += alpha * (x - self.lowpass);
+                self.prev_lowpass = self.lowpass;
+                total_sq += (x as f64) * (x as f64);
+                bass_sq += (self.lowpass as f64) * (self.lowpass as f64);
+            }
+            let rms = (total_sq / samples.len() as f64).sqrt() as f32;
+            let bass_rms = (bass_sq / samples.len() as f64).sqrt() as f32;
+            let to_db = |v: f32| (20.0 * v.max(1e-6).log10()).clamp(-60.0, 0.0);
+            let level_db = to_db(rms);
+            let bass_db = to_db(bass_rms);
+            // Baseline beim Start auf das aktuelle Signal setzen, damit es keine Start-Feuerwerk-Trigger gibt.
+            if !self.baseline_initialized {
+                self.baseline_db = bass_db;
+                self.baseline_initialized = true;
+            }
+            // Baseline asymmetrisch: bei plötzlichen Bassanstiegen langsam folgen,
+            // bei abfallendem Bass schneller nach unten. So werden Kicks nicht nach
+            // wenigen Treffern durch eine zu schnell steigende Baseline unterdrückt.
+            let baseline_rate = if bass_db > self.baseline_db { 0.002 } else { 0.035 };
+            self.baseline_db += (bass_db - self.baseline_db) * baseline_rate;
+            let peak_over_baseline = bass_db - self.baseline_db;
+            let kick = bass_db >= self.threshold_db && peak_over_baseline >= 2.8 && self.last_kick.elapsed() >= self.cooldown;
+            if kick { self.last_kick = Instant::now(); }
+            AudioFrame { level_db, bass_db, kick }
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct AudioState {
+        pub waveform: [f32; 64],
+        pub level_db: f32,
+        pub bass_db: f32,
+        pub last_kick: Option<Instant>,
+        pub pulse_color: [u8; 3],
+        pub status: String,
+    }
+    impl Default for AudioState {
+        fn default() -> Self {
+            Self { waveform: [0.0; 64], level_db: -60.0, bass_db: -60.0,
+                last_kick: None, pulse_color: [255, 255, 255], status: "Starting Windows audio loopback…".into() }
+        }
+    }
+
+    pub fn start_loopback(shared: std::sync::Arc<crate::Shared>) {
+        let worker_shared = shared.clone();
+        let _ = std::thread::Builder::new().name("Lyrify WASAPI loopback".into()).spawn(move || {
+            if let Err(e) = capture_loop(worker_shared.clone()) {
+                worker_shared.audio.lock().unwrap().status = format!("Loopback error: {e}");
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    fn capture_loop(shared: std::sync::Arc<crate::Shared>) -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::VecDeque;
+        use wasapi::*;
+        initialize_mta().ok().map_err(|e| std::io::Error::other(format!("COM initialization failed: {e:?}")))?;
+        let enumerator = DeviceEnumerator::new()?;
+        let render_device = enumerator.get_default_device(Direction::Render)?;
+        let mut client = render_device.get_iaudioclient()?;
+        let fmt = WaveFormat::new(32, 32, SampleType::Float, 44100, 2, None);
+        let (_default_period, min_period) = client.get_device_period()?;
+        let stream_mode = StreamMode::PollingShared { autoconvert: true, buffer_duration_hns: min_period };
+        // Render endpoint opened as capture direction is WASAPI system loopback.
+        client.initialize_client(&fmt, Direction::Capture, stream_mode, None)?;
+        let capture = client.get_audiocaptureclient()?;
+        client.start_stream()?;
+        shared.audio.lock().unwrap().status = "Connected — capturing system output".into();
+
+        let mut bytes = VecDeque::<u8>::with_capacity(64 * 1024);
+        let frame_count = 512usize;
+        let chunk_bytes = frame_count * 2 * 4;
+        let mut detector = BassKickDetector::new(44100.0, -18.0, 180);
+        let colors: [[u8; 3]; 6] = [[0,235,255],[255,40,210],[80,255,100],[255,150,25],[70,120,255],[255,60,80]];
+        let mut color_idx = 0usize;
+        loop {
+            capture.read_from_device_to_deque(&mut bytes)?;
+            while bytes.len() >= chunk_bytes {
+                let mut mono = Vec::with_capacity(frame_count);
+                for _ in 0..frame_count {
+                    let mut l = [0u8; 4]; let mut r = [0u8; 4];
+                    for b in &mut l { *b = bytes.pop_front().unwrap_or(0); }
+                    for b in &mut r { *b = bytes.pop_front().unwrap_or(0); }
+                    let left = f32::from_le_bytes(l); let right = f32::from_le_bytes(r);
+                    mono.push(((left + right) * 0.5).clamp(-1.0, 1.0));
+                }
+                let cfg = shared.cfg.lock().unwrap().clone();
+                detector.set_threshold(cfg.pulse_threshold_db);
+                detector.set_cooldown(cfg.pulse_cooldown_ms.max(0) as u32);
+                let result = detector.process(&mono);
+                let mut waveform = [0.0f32; 64];
+                for i in 0..64 {
+                    let start = i * mono.len() / 64; let end = ((i+1) * mono.len() / 64).max(start+1);
+                    let chunk = &mono[start..end.min(mono.len())];
+                    waveform[i] = (chunk.iter().map(|x| (x*x) as f64).sum::<f64>() / chunk.len() as f64).sqrt() as f32;
+                }
+                let mut state = shared.audio.lock().unwrap();
+                state.waveform = waveform; state.level_db = result.level_db; state.bass_db = result.bass_db;
+                if result.kick {
+                    state.last_kick = Some(Instant::now());
+                    if cfg.pulse_random_color { color_idx = (color_idx + 1) % colors.len(); state.pulse_color = colors[color_idx]; }
+                    else { state.pulse_color = crate::config::hex_rgb(&cfg.pulse_color); }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn capture_loop(_shared: std::sync::Arc<crate::Shared>) -> Result<(), Box<dyn std::error::Error>> {
+        Err("System loopback capture is only supported on Windows".into())
+    }
+}
+
 
 mod hotkeys {
 //! Globale Hotkeys über RegisterHotKey (kein Tastatur-Hook nötig).
@@ -461,7 +640,7 @@ mod win {
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        DefWindowProcW(hwnd, msg, wp, lp)
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
     }
 
     pub struct LayeredWindow {
@@ -637,12 +816,27 @@ pub fn run(shared: Arc<Shared>) {
     let mut transition_start = Instant::now();
     let mut settled = false;
     let mut last_lift = Instant::now();
+    // Pulse-Farbe wird aus der Appearance-Einstellung übernommen.
 
     loop {
         window.pump();
         let cfg = shared.cfg.lock().unwrap().clone();
         let snap = shared.player.snapshot();
         let lines = render::compute(&cfg, &snap);
+
+        // Pulse wird nur durch einen WASAPI-Bass/Kick-Trigger gestartet.
+        let audio = shared.audio.lock().unwrap().clone();
+        let pulse_color = if cfg.pulse_random_color { audio.pulse_color } else { crate::config::hex_rgb(&cfg.pulse_color) };
+        // Zeitliche Hüllkurve; die eigentliche Intensität wird beim Glyph-Rendering
+        // angewendet. 100 % Strength entspricht dort bis zu 90 % Deckkraft im Zentrum.
+        let pulse_alpha = if cfg.pulse_on_kick {
+            audio.last_kick.map(|kick| {
+                let age = kick.elapsed().as_secs_f32();
+                if age < 0.055 { age / 0.055 }
+                else if age < 0.36 { (1.0 - (age - 0.055) / 0.305).powi(2) }
+                else { 0.0 }
+            }).unwrap_or(0.0)
+        } else { 0.0 };
 
         // Übergangs-Animation nur neu starten, wenn sich die aktive Zeile wirklich ändert.
         let active_text = lines.as_ref().and_then(|l| l.iter().find(|(_, cur)| *cur).map(|(t, _)| t.clone()));
@@ -671,7 +865,7 @@ pub fn run(shared: Arc<Shared>) {
                 let since = transition_start.elapsed().as_secs_f32();
                 let tms = cfg.transition_ms.max(50) as f32 / 1000.0;
                 let transition_active = cfg.line_transition != "none" && since < tms;
-                animating = cfg.word_animation != "none" || transition_active;
+                animating = cfg.word_animation != "none" || transition_active || pulse_alpha > 0.0;
 
                 let changed = match &last_input {
                     Some((c, l)) => *c != cfg || *l != lines,
@@ -685,7 +879,7 @@ pub fn run(shared: Arc<Shared>) {
                 }
                 if animating || !settled {
                     if let Some(lay) = &layout {
-                        let frame = render::draw(&mut renderer, &cfg, lay, start.elapsed().as_secs_f32(), since, dpi);
+                        let frame = render::draw(&mut renderer, &cfg, lay, start.elapsed().as_secs_f32(), since, dpi, pulse_color, pulse_alpha);
                         let alpha = ((cfg.opacity.clamp(10, 100) as f32 / 100.0) * 255.0).round() as u8;
                         let _ = window.update(&frame.bgra, lay.win_x - lay.gm, lay.win_y - lay.gm, frame.w, frame.h, alpha);
                     }
@@ -701,7 +895,6 @@ pub fn run(shared: Arc<Shared>) {
         std::thread::sleep(Duration::from_millis(if animating { 16 } else { 60 }));
     }
 }
-
 }
 
 mod player {
@@ -1482,7 +1675,7 @@ struct Gs {
 }
 
 /// `clock`: laufende Zeit in s (für Wellen usw.), `since_transition`: s seit Zeilenwechsel.
-pub fn draw(r: &mut Renderer, cfg: &Config, lay: &Layout, clock: f32, since_transition: f32, dpi: f32) -> Frame {
+pub fn draw(r: &mut Renderer, cfg: &Config, lay: &Layout, clock: f32, since_transition: f32, dpi: f32, pulse_color: [u8; 3], pulse_alpha: f32) -> Frame {
     let gm = lay.gm;
     let (fw, fh) = (lay.width + 2 * gm, lay.height + 2 * gm);
     let mut buf = vec![0u8; (fw * fh * 4) as usize];
@@ -1546,6 +1739,7 @@ pub fn draw(r: &mut Renderer, cfg: &Config, lay: &Layout, clock: f32, since_tran
         if lighten > 0.0 {
             color = blend(color, [255, 255, 255], lighten);
         }
+        // Pulse wird separat nach dem kompletten Text-/Glow-Rendering überlagert.
         states.push(Some(Gs { x: g.x + dx + off, y: g.y + dy + transition_y + off, size: g.size * scale, color, alpha, scale }));
     }
 
@@ -1618,6 +1812,44 @@ pub fn draw(r: &mut Renderer, cfg: &Config, lay: &Layout, clock: f32, since_tran
         blit_mask(&mut buf, fw, fh, &ras.data, ras.w as i32, ras.h as i32, x, y, st.color, 255.0 * st.alpha);
     }
 
+    // 4) Pulse: exakt dieselbe Center-/Radius-/Mask-Logik wie der normale Glow,
+    // aber mit eigener Farbe/Strength und einem etwas größeren Radius.
+    if pulse_alpha > 0.0 {
+        let strength = cfg.pulse_strength.clamp(0.0, 300.0) / 100.0;
+        let peak = (0.90 * pulse_alpha.clamp(0.0, 1.0) * strength).clamp(0.0, 1.0);
+        if peak > 0.0 {
+            let core = cfg.glow_core.clamp(0, 80) as u8;
+            for (g, st) in lay.glyphs.iter().zip(&states) {
+                let Some(st) = st else { continue; };
+                // 1:1 vom normalen Glow übernommen: Center anhand advance + vmetrics.
+                let (asc, desc, _) = r.vmetrics(g.font, st.size);
+                let adv = r.raster(g.font, g.ch, st.size).adv;
+                let (cx, cy) = (st.x + adv / 2.0, st.y + (asc + desc) / 2.0);
+                // Falls Glow deaktiviert ist, Radius analog zu dessen Layout-Berechnung.
+                let base_rad = if g.glow_r > 0.0 { g.glow_r * st.scale }
+                    else {
+                        (g.adv.max(g.size) * 0.62 * cfg.glow_size.clamp(50, 200) as f32 / 100.0)
+                        .max(10.0) * st.scale
+                    };
+                // Pulse immer etwas größer als der normale Glow.
+                let pulse_rad = (base_rad * 1.12).max(10.0);
+                let d = (pulse_rad * 2.0).round().max(2.0) as usize;
+                let mask = r.glow_mask(d, core).clone();
+                let (px0, py0) = ((cx - d as f32 / 2.0 + off).round() as i32, (cy - d as f32 / 2.0 + off).round() as i32);
+                for j in 0..d as i32 {
+                    let py = py0 + j;
+                    if py < 0 || py >= fh { continue; }
+                    for i in 0..d as i32 {
+                        let px = px0 + i;
+                        if px < 0 || px >= fw { continue; }
+                        let a = (mask[j as usize * d + i as usize] as f32 * peak * st.alpha + 0.5) as u32;
+                        if a > 0 { put(&mut buf, ((py * fw + px) * 4) as usize, pulse_color, a); }
+                    }
+                }
+            }
+        }
+    }
+
     Frame { w: fw, h: fh, bgra: buf }
 }
 
@@ -1633,7 +1865,7 @@ mod tests {
             ("And the next line follows here".into(), false),
         ];
         let lay = layout(&mut r, cfg, &lines, 1600, 900, 96.0).expect("layout");
-        let f = draw(&mut r, cfg, &lay, clock, since, 96.0);
+        let f = draw(&mut r, cfg, &lay, clock, since, 96.0, [255, 255, 255], 0.0);
         let mut raw = Vec::new();
         raw.extend_from_slice(&(f.w as u32).to_le_bytes());
         raw.extend_from_slice(&(f.h as u32).to_le_bytes());
@@ -1690,6 +1922,16 @@ const ACCENT: Color32 = Color32::from_rgb(0x8B, 0x7B, 0xFF);
 const GREEN: Color32 = Color32::from_rgb(0x3D, 0xDC, 0x97);
 const AMBER: Color32 = Color32::from_rgb(0xF5, 0xC4, 0x51);
 const RED: Color32 = Color32::from_rgb(0xFF, 0x7A, 0x88);
+
+// Appearance card order: smaller numbers appear first. Equal values keep source order.
+const APPEARANCE_ORDER: &[(&str, i32)] = &[
+    ("transparency", 1),
+    ("glow", 2),
+    ("outline", 3),
+    ("background", 4),
+    ("gradient", 5),
+    ("pulse", 6),
+];
 
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
@@ -2071,46 +2313,75 @@ impl SettingsApp {
             slider_f(ui, "Speed", &mut cfg.wave_speed, 0.5..=10.0, 0.5, " ×");
             slider_f(ui, "Letter stagger", &mut cfg.letter_stagger, 0.0..=400.0, 5.0, " ms");
         });
-        card(ui, "Gradient", None, |ui| {
-            switch(ui, "Gradient across text", &mut cfg.gradient, Some("Replaces the normal text color with a gradient."));
-            color_row(ui, "Start color", &mut cfg.gradient_start);
-            color_row(ui, "End color", &mut cfg.gradient_end);
-        });
     }
 
     fn page_look(&mut self, ui: &mut egui::Ui, cfg: &mut Config) {
         header(ui, "Appearance", "Fine-tune readability and background.");
-        card(ui, "Transparency", None, |ui| {
-            slider_i(ui, "Overlay opacity", &mut cfg.opacity, 20..=100, " %");
-        });
-        card(
-            ui,
-            "Glow",
-            Some(
-                "Hinter jedem Buchstaben liegt ein weicher Kreis, der nach außen ausblendet. \
-                 Er folgt dem Buchstaben bei Animationen.",
-            ),
-            |ui| {
-                switch(ui, "Enable glow", &mut cfg.glow, None);
-                chips(ui, "Glow color", &mut cfg.glow_color_mode, &[("Color of the letter", "letter"), ("Fixed color", "fixed")]);
-                color_row(ui, "Fixed glow color", &mut cfg.glow_color);
-                slider_i(ui, "Glow radius", &mut cfg.glow_size, 50..=200, " %");
-                slider_i(ui, "Solid core", &mut cfg.glow_core, 0..=80, " %");
-                slider_i(ui, "Center opacity", &mut cfg.glow_opacity, 10..=100, " %");
-                slider_i(ui, "Brighten letters", &mut cfg.glow_letter_lighten, 0..=100, " %");
-                ui.label(RichText::new("✓ Smooth glow is always active (echtes Per-Pixel-Alpha).").color(GREEN).size(12.0));
-            },
-        );
-        card(ui, "Outline", Some("Helps keep text readable on bright backgrounds."), |ui| {
-            switch(ui, "Text-Outline aktivieren", &mut cfg.outline, None);
-            slider_i(ui, "Thickness", &mut cfg.outline_width, 1..=5, " px");
-            color_row(ui, "Color", &mut cfg.outline_color);
-        });
-        card(ui, "Background", None, |ui| {
-            switch(ui, "Backgroundbox hinter dem Text", &mut cfg.background, None);
-            color_row(ui, "Color", &mut cfg.background_color);
-        });
+        let mut ordered: Vec<(&str, i32)> = APPEARANCE_ORDER.to_vec();
+        ordered.sort_by_key(|(_, order)| *order);
+        for (key, _) in ordered {
+            match key {
+                "transparency" => card(ui, "Transparency", None, |ui| {
+                    slider_i(ui, "Overlay opacity", &mut cfg.opacity, 20..=100, " %");
+                }),
+                "glow" => card(ui, "Glow", Some("Hinter jedem Buchstaben liegt ein weicher Kreis, der nach außen ausblendet. Er folgt dem Buchstaben bei Animationen."), |ui| {
+                    switch(ui, "Enable glow", &mut cfg.glow, None);
+                    chips(ui, "Glow color", &mut cfg.glow_color_mode, &[("Color of the letter", "letter"), ("Fixed color", "fixed")]);
+                    color_row(ui, "Fixed glow color", &mut cfg.glow_color);
+                    slider_i(ui, "Glow radius", &mut cfg.glow_size, 50..=200, " %");
+                    slider_i(ui, "Solid core", &mut cfg.glow_core, 0..=80, " %");
+                    slider_i(ui, "Center opacity", &mut cfg.glow_opacity, 10..=100, " %");
+                    slider_i(ui, "Brighten letters", &mut cfg.glow_letter_lighten, 0..=100, " %");
+                    ui.label(RichText::new("✓ Smooth glow is always active (echtes Per-Pixel-Alpha).").color(GREEN).size(12.0));
+                }),
+                "outline" => card(ui, "Outline", Some("Helps keep text readable on bright backgrounds."), |ui| {
+                    switch(ui, "Text-Outline aktivieren", &mut cfg.outline, None);
+                    slider_i(ui, "Thickness", &mut cfg.outline_width, 1..=5, " px");
+                    color_row(ui, "Color", &mut cfg.outline_color);
+                }),
+                "background" => card(ui, "Background", None, |ui| {
+                    switch(ui, "Backgroundbox hinter dem Text", &mut cfg.background, None);
+                    color_row(ui, "Color", &mut cfg.background_color);
+                }),
+                "gradient" => card(ui, "Gradient", None, |ui| {
+                    switch(ui, "Gradient across text", &mut cfg.gradient, Some("Adds a gradient without replacing other effects."));
+                    color_row(ui, "Start color", &mut cfg.gradient_start);
+                    color_row(ui, "End color", &mut cfg.gradient_end);
+                }),
+                "pulse" => card(ui, "Bass / Kick Pulse", Some("Live system-audio loopback, bass peaks, and adjustable trigger threshold."), |ui| {
+                    switch(ui, "Pulse on bass/kick", &mut cfg.pulse_on_kick, None);
+                    slider_f(ui, "Pulse strength", &mut cfg.pulse_strength, 0.0..=300.0, 1.0, " %");
+                    slider_f(ui, "Bass threshold", &mut cfg.pulse_threshold_db, -45.0..=0.0, 1.0, " dB");
+                    slider_i(ui, "Trigger cooldown", &mut cfg.pulse_cooldown_ms, 80..=800, " ms");
+                    ui.label(RichText::new("Lower threshold = more sensitive. Higher threshold = fewer triggers.").color(MUTED).size(12.0));
+                    switch(ui, "Random Pulse Color", &mut cfg.pulse_random_color, Some("Use random pulse colors instead of the fixed color."));
+                    if !cfg.pulse_random_color { color_row(ui, "Pulse flash color", &mut cfg.pulse_color); }
+                    ui.separator();
+                    let audio = self.shared.audio.lock().unwrap().clone();
+                    let status_color = if audio.status.starts_with("Connected") { MUTED } else { AMBER };
+                    ui.label(RichText::new(format!("{} | Level: {:.1} dB | Bass: {:.1} dB", audio.status, audio.level_db, audio.bass_db)).color(status_color).size(12.0));
+                    let (wave_rect, wave_response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 88.0), egui::Sense::click_and_drag());
+                    if wave_response.dragged() {
+                        if let Some(pointer) = wave_response.interact_pointer_pos() {
+                            let amp = ((wave_rect.bottom() - pointer.y) / wave_rect.height()).clamp(10.0_f32.powf(-45.0 / 20.0), 1.0);
+                            cfg.pulse_threshold_db = (20.0 * amp.log10()).clamp(-45.0, 0.0);
+                        }
+                    }
+                    let painter = ui.painter_at(wave_rect);
+                    painter.rect_filled(wave_rect, 5.0, egui::Color32::from_rgb(18, 20, 28));
+                    for i in 0..5 { let y = wave_rect.top() + wave_rect.height() * i as f32 / 4.0; painter.line_segment([egui::pos2(wave_rect.left(), y), egui::pos2(wave_rect.right(), y)], egui::Stroke::new(1.0_f32, egui::Color32::from_gray(38))); }
+                    let threshold_amp = 10.0_f32.powf(cfg.pulse_threshold_db / 20.0).clamp(0.0, 1.0);
+                    let threshold_y = wave_rect.bottom() - threshold_amp * wave_rect.height();
+                    painter.line_segment([egui::pos2(wave_rect.left(), threshold_y), egui::pos2(wave_rect.right(), threshold_y)], egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255, 180, 60)));
+                    let bar_w = wave_rect.width() / audio.waveform.len() as f32;
+                    for (i, value) in audio.waveform.iter().enumerate() { let h = value.clamp(0.0, 1.0) * wave_rect.height(); let x = wave_rect.left() + i as f32 * bar_w; let rect = egui::Rect::from_min_max(egui::pos2(x + 1.0, wave_rect.bottom() - h), egui::pos2(x + (bar_w - 1.0).max(1.0), wave_rect.bottom())); painter.rect_filled(rect, 1.0, egui::Color32::from_rgb(90, 210, 230)); }
+                    ui.label(RichText::new("Drag the orange line to set the trigger level. Lower = more sensitive.").color(MUTED).size(11.0));
+                }),
+                _ => {},
+            }
+        }
     }
+
 
     fn page_behavior(&mut self, ui: &mut egui::Ui, cfg: &mut Config) {
         header(ui, "Behavior", "Sync, hotkeys, and window behavior.");
@@ -2207,7 +2478,7 @@ impl eframe::App for SettingsApp {
             *self.shared.cfg.lock().unwrap() = cfg;
             self.shared.dirty.store(true, Ordering::Relaxed);
         }
-        ctx.request_repaint_after(Duration::from_millis(250));
+        ctx.request_repaint_after(Duration::from_millis(33));
     }
 }
 
@@ -2230,6 +2501,7 @@ pub struct Shared {
     /// Config wurde geändert und muss gespeichert werden
     pub dirty: AtomicBool,
     pub hotkey_error: Mutex<String>,
+    pub audio: Mutex<audio_detect::AudioState>,
 }
 
 #[cfg(windows)]
@@ -2259,8 +2531,10 @@ fn main() -> eframe::Result {
         player,
         dirty: AtomicBool::new(false),
         hotkey_error: Mutex::new(String::new()),
+        audio: Mutex::new(audio_detect::AudioState::default()),
     });
 
+    audio_detect::start_loopback(shared.clone());
     {
         let s = shared.clone();
         std::thread::spawn(move || overlay::run(s));
