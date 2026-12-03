@@ -3,6 +3,7 @@
 use crate::config::{hex_rgb, rgb_hex, save_config, Config};
 use crate::render;
 use crate::Shared;
+use crate::navbar::{accent_alpha, category_window, item_bases, liquid_indicator, Category};
 use eframe::egui::{self, Color32, Key, RichText, Stroke};
 use std::ops::RangeInclusive;
 use std::sync::atomic::Ordering;
@@ -15,12 +16,6 @@ const CARD: Color32 = Color32::from_rgb(0x18, 0x1D, 0x26);
 const ELEV: Color32 = Color32::from_rgb(0x23, 0x2A, 0x36);
 const BORDER: Color32 = Color32::from_rgb(0x2B, 0x33, 0x41);
 /// Sichtbare Slider-Schiene (hebt sich von CARD ab).
-/// Pillen-Navigation oben.
-const NAV_OUTER: Color32 = Color32::from_rgb(0x1B, 0x20, 0x2A);
-const NAV_INNER: Color32 = Color32::from_rgb(0x12, 0x16, 0x1D);
-const TAB_TEXT: Color32 = Color32::from_rgb(0xC9, 0xCF, 0xD9);
-const TAB_W: f32 = 150.0;
-const TAB_H: f32 = 42.0;
 const TRACK: Color32 = Color32::from_rgb(0x34, 0x3C, 0x4B);
 const MUTED: Color32 = Color32::from_rgb(0xA0, 0xA9, 0xB8);
 const GREEN: Color32 = Color32::from_rgb(0x3D, 0xDC, 0x97);
@@ -29,16 +24,6 @@ const RED: Color32 = Color32::from_rgb(0xFF, 0x7A, 0x88);
 
 #[derive(PartialEq, Clone, Copy)]
 enum Feature { Overlay, ComingSoon, Settings }
-
-#[derive(PartialEq, Clone, Copy)]
-enum Tab { Text, Anim, Look, Behavior }
-
-const TABS: &[(Tab, &str)] = &[
-    (Tab::Text, crate::OVERLAY_CONFIG_CATEGORIES[0]),
-    (Tab::Anim, crate::OVERLAY_CONFIG_CATEGORIES[1]),
-    (Tab::Look, crate::OVERLAY_CONFIG_CATEGORIES[2]),
-    (Tab::Behavior, crate::OVERLAY_CONFIG_CATEGORIES[3]),
-];
 
 const ANCHORS: &[(&str, &str)] = &[
     ("top_left", "Top left"),
@@ -62,10 +47,15 @@ const APPEARANCE_ORDER: &[(&str, i32)] = &[
     ("background", 6),
 ];
 
+/// Kontext, den die Kategorie-Seiten einer Funktion bekommen.
+struct PageCtx<'a> {
+    app: &'a mut SettingsApp,
+    cfg: &'a mut Config,
+}
+
 pub struct SettingsApp {
     shared: Arc<Shared>,
     feature: Feature,
-    tab: Tab,
     families: Vec<String>,
     capturing: Option<&'static str>,
 }
@@ -83,10 +73,6 @@ fn tint(base: Color32, accent: Color32, amount: f32) -> Color32 {
     ))
 }
 
-fn accent_alpha(accent: Color32, alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alpha)
-}
-
 impl SettingsApp {
     pub fn new(cc: &eframe::CreationContext<'_>, shared: Arc<Shared>) -> Self {
         let mut v = egui::Visuals::dark();
@@ -99,7 +85,7 @@ impl SettingsApp {
         v.hyperlink_color = default_accent;
         cc.egui_ctx.set_visuals(v);
         load_windows_fonts(&cc.egui_ctx);
-        Self { shared, feature: Feature::Overlay, tab: Tab::Text, families: render::system_families(), capturing: None }
+        Self { shared, feature: Feature::Overlay, families: render::system_families(), capturing: None }
     }
 }
 
@@ -589,64 +575,7 @@ impl SettingsApp {
 // Liquid-Navigation
 // --------------------------------------------------------------------------- //
 
-/// Animierter "Liquid"-Indikator, der vom alten zum neuen ausgewählten Eintrag fließt.
-///
-/// Jede Kante (links/oben/rechts/unten) wird einzeln weich nachgeführt:
-/// Die Kante in Bewegungsrichtung läuft schnell voraus, die hintere zieht langsam
-/// nach. Dadurch dehnt sich die Pille wie ein Tropfen und zieht sich am Ziel
-/// wieder zusammen. Während sie gestreckt ist, wird sie quer leicht schmaler.
-fn liquid_indicator(ctx: &egui::Context, id: egui::Id, target: egui::Rect, accent: Color32, rounding: f32) -> Vec<egui::Shape> {
-    const FAST: f32 = 20.0;
-    const SLOW: f32 = 8.0;
-
-    let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
-    let tgt = [target.left(), target.top(), target.right(), target.bottom()];
-    let mut cur: [f32; 4] = ctx.data(|d| d.get_temp(id)).unwrap_or(tgt);
-
-    let mut settled = true;
-    for i in 0..4 {
-        let delta = tgt[i] - cur[i];
-        // links/oben wachsen nach negativ, rechts/unten nach positiv.
-        let expanding = if i < 2 { delta < 0.0 } else { delta > 0.0 };
-        let k = if expanding { FAST } else { SLOW };
-        cur[i] += delta * (1.0 - (-k * dt).exp());
-        if (tgt[i] - cur[i]).abs() < 0.25 {
-            cur[i] = tgt[i];
-        } else {
-            settled = false;
-        }
-    }
-    ctx.data_mut(|d| d.insert_temp(id, cur));
-    if !settled {
-        ctx.request_repaint();
-    }
-
-    let mut rect = egui::Rect::from_min_max(egui::pos2(cur[0], cur[1]), egui::pos2(cur[2], cur[3]));
-    // Quer-Stauchung: je stärker gestreckt, desto dünner (wie ein fließender Tropfen).
-    let stretch_x = (rect.width() / target.width().max(1.0) - 1.0).clamp(0.0, 1.5);
-    let stretch_y = (rect.height() / target.height().max(1.0) - 1.0).clamp(0.0, 1.5);
-    rect = rect.shrink2(egui::vec2(
-        rect.width() * 0.10 * stretch_y,
-        rect.height() * 0.12 * stretch_x,
-    ));
-
-    let rounding = rounding.min(rect.height() * 0.5);
-    let motion = (stretch_x + stretch_y).min(1.0);
-    vec![
-        // weicher Schein, beim Fließen etwas stärker
-        egui::Shape::rect_filled(rect.expand(3.0), rounding + 3.0, accent_alpha(accent, (22.0 + 40.0 * motion) as u8)),
-        egui::Shape::rect_filled(rect, rounding, accent),
-        egui::Shape::rect_stroke(rect, rounding, Stroke::new(1.0_f32, accent_alpha(Color32::WHITE, 28))),
-    ]
-}
-
-/// Hintergrund-Flächen der Einträge (unter dem Indikator gezeichnet).
-fn item_bases(items: &[(egui::Rect, bool)]) -> Vec<egui::Shape> {
-    items
-        .iter()
-        .map(|(r, hovered)| egui::Shape::rect_filled(*r, 9.0, if *hovered { ELEV } else { CARD }))
-        .collect()
-}
+// Liquid-Indikator, Pillen-Tabs und Nav-Bar liegen in navbar.rs.
 
 /// Navigations-Button ohne eigene Füllung: Fläche + Liquid-Indikator werden
 /// darunter vom Aufrufer gezeichnet, der Button liefert nur Rand und Text.
@@ -670,21 +599,6 @@ fn animated_nav_button(
             .stroke(Stroke::new(1.0_f32, border_color))
             .rounding(9.0),
     )
-}
-
-/// Tab in der Pillen-Navigation: kein Rand, keine Fläche – nur Text.
-/// Die Liquid-Pille und der Hover-Schimmer werden darunter gezeichnet.
-fn pill_tab(ui: &mut egui::Ui, id: &'static str, label: &str, selected: bool, width: f32, height: f32) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
-    let t = ui.ctx().animate_bool_with_time(egui::Id::new(id), selected, 0.22);
-    let hover = ui.ctx().animate_bool_with_time(egui::Id::new(id).with("hover"), resp.hovered() && !selected, 0.12);
-    let base = TAB_TEXT;
-    let text_color: Color32 = egui::lerp(egui::Rgba::from(base)..=egui::Rgba::from(Color32::WHITE), (t + hover * 0.5).min(1.0)).into();
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(15.0), text_color);
-    resp
 }
 
 fn nav_item(ui: &mut egui::Ui, id: &'static str, label: &str, selected: bool, accent: Color32) -> egui::Response {
@@ -865,70 +779,16 @@ impl eframe::App for SettingsApp {
                         ui.label(RichText::new("This Function is Coming Soon..").size(22.0).color(MUTED));
                     });
                 } else {
-                    // Die Tab-Leiste wird anhand ihrer festen Gesamtbreite exakt
-                    // horizontal in der rechten Inhaltsflaeche zentriert.
-                    ui.horizontal(|ui| {
-                        // Äußerer Ring (5) + innere Spur (5) auf jeder Seite.
-                        let tabs_width = TABS.len() as f32 * TAB_W + 2.0 * (5.0 + 5.0) + 2.0;
-                        let left_space = ((ui.available_width() - tabs_width) * 0.5).max(0.0);
-                        ui.add_space(left_space);
-                        // Äußere Pille: heller Ring mit feinem Rand.
-                        egui::Frame::none()
-                            .fill(NAV_OUTER)
-                            .stroke(Stroke::new(1.0_f32, BORDER))
-                            .rounding(999.0)
-                            .inner_margin(egui::Margin::same(5.0))
-                            .show(ui, |ui| {
-                                // Innere Spur: dunkler, darin gleitet die Liquid-Pille.
-                                egui::Frame::none()
-                                    .fill(NAV_INNER)
-                                    .stroke(Stroke::new(1.0_f32, accent_alpha(Color32::WHITE, 10)))
-                                    .rounding(999.0)
-                                    .inner_margin(egui::Margin::same(5.0))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 0.0;
-                                            let liquid_slot = ui.painter().add(egui::Shape::Noop);
-                                            let mut items: Vec<(egui::Rect, bool)> = Vec::new();
-                                            let mut sel = 0;
-                                            for (i, (tab, name)) in TABS.iter().enumerate() {
-                                                let id = match tab {
-                                                    Tab::Text => "tab-text-position-selection",
-                                                    Tab::Anim => "tab-animations-selection",
-                                                    Tab::Look => "tab-appearance-selection",
-                                                    Tab::Behavior => "tab-behavior-selection",
-                                                };
-                                                let r = pill_tab(ui, id, name, self.tab == *tab, TAB_W, TAB_H);
-                                                items.push((r.rect, r.hovered()));
-                                                if r.clicked() {
-                                                    self.tab = *tab;
-                                                }
-                                                if self.tab == *tab {
-                                                    sel = i;
-                                                }
-                                            }
-                                            // Dezenter Hover-Schimmer + Liquid-Pille, beide unter dem Text.
-                                            let mut shapes: Vec<egui::Shape> = items
-                                                .iter()
-                                                .enumerate()
-                                                .filter(|(i, (_, h))| *h && *i != sel)
-                                                .map(|(_, (r, _))| egui::Shape::rect_filled(*r, r.height() * 0.5, accent_alpha(Color32::WHITE, 8)))
-                                                .collect();
-                                            shapes.extend(liquid_indicator(ui.ctx(), egui::Id::new("liquid-tabs"), items[sel].0, accent, f32::INFINITY));
-                                            ui.painter().set(liquid_slot, egui::Shape::Vec(shapes));
-                                        });
-                                    });
-                            });
-                    });
-                    ui.add_space(20.0);
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        match self.tab {
-                            Tab::Text => self.page_text(ui, &mut cfg),
-                            Tab::Anim => self.page_anim(ui, &mut cfg),
-                            Tab::Look => self.page_look(ui, &mut cfg),
-                            Tab::Behavior => self.page_behavior(ui, &mut cfg),
-                        }
-                    });
+                    // Overlay-Funktion: Unterkategorien über die gemeinsame Nav-Bibliothek.
+                    let names = crate::OVERLAY_CONFIG_CATEGORIES;
+                    let categories = [
+                        Category::new(1, names[0], |p: &mut PageCtx, ui: &mut egui::Ui| p.app.page_text(ui, p.cfg)),
+                        Category::new(2, names[1], |p: &mut PageCtx, ui: &mut egui::Ui| p.app.page_anim(ui, p.cfg)),
+                        Category::new(3, names[2], |p: &mut PageCtx, ui: &mut egui::Ui| p.app.page_look(ui, p.cfg)),
+                        Category::new(4, names[3], |p: &mut PageCtx, ui: &mut egui::Ui| p.app.page_behavior(ui, p.cfg)),
+                    ];
+                    let mut page = PageCtx { app: &mut *self, cfg: &mut cfg };
+                    category_window(ui, "overlay", accent, &mut page, &categories);
                 }
             });
 

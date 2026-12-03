@@ -1684,6 +1684,7 @@ mod tests {
 #[path = "Overlay.rs"]
 #[allow(non_snake_case)]
 mod Overlay;
+mod navbar;
 
 // Kein Konsolenfenster (wie pythonw.exe)
 
