@@ -2,3 +2,4 @@ target/
 lyrics_overlay_icon.ico
 lyrics_overlay_icon.png
 Cargo.lock
+*.code-workspace
