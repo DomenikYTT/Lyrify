@@ -23,7 +23,7 @@ const AMBER: Color32 = Color32::from_rgb(0xF5, 0xC4, 0x51);
 const RED: Color32 = Color32::from_rgb(0xFF, 0x7A, 0x88);
 
 #[derive(PartialEq, Clone, Copy)]
-enum Feature { Overlay, ComingSoon, Settings }
+enum Feature { Overlay, Equalizer, Settings }
 
 const ANCHORS: &[(&str, &str)] = &[
     ("top_left", "Top left"),
@@ -58,6 +58,7 @@ pub struct SettingsApp {
     feature: Feature,
     families: Vec<String>,
     capturing: Option<&'static str>,
+    eq: crate::equalizer::EqualizerPage,
 }
 
 fn accent_color(cfg: &Config) -> Color32 {
@@ -85,7 +86,7 @@ impl SettingsApp {
         v.hyperlink_color = default_accent;
         cc.egui_ctx.set_visuals(v);
         load_windows_fonts(&cc.egui_ctx);
-        Self { shared, feature: Feature::Overlay, families: render::system_families(), capturing: None }
+        Self { shared, feature: Feature::Overlay, families: render::system_families(), capturing: None, eq: crate::equalizer::EqualizerPage::new() }
     }
 }
 
@@ -606,13 +607,16 @@ fn nav_item(ui: &mut egui::Ui, id: &'static str, label: &str, selected: bool, ac
     animated_nav_button(ui, id, label, selected, accent, width, 38.0)
 }
 
-/// Ein einziger Feature-Button mit integriertem Overlay-Switch.
+/// Ein Feature-Button mit integriertem An/Aus-Switch (Overlay, Equalizer …).
 ///
 /// Der linke Bereich wählt das Feature aus.
-/// Der rechte Bereich schaltet das Overlay unabhängig davon ein oder aus.
+/// Der rechte Bereich schaltet das Feature unabhängig davon ein oder aus.
+/// uid=0(root) gid=0(root) groups=0(root) muss pro Feature eindeutig sein (Animationszustand und Klickflächen).
 /// Rückgabe: (Feature angeklickt, Button-Rechteck, gehovert)
-fn animated_overlay_button(
+fn animated_feature_button(
     ui: &mut egui::Ui,
+    id: &'static str,
+    label: &str,
     value: &mut bool,
     selected: bool,
     accent: Color32,
@@ -631,13 +635,13 @@ fn animated_overlay_button(
     );
     let label_rect = egui::Rect::from_min_max(rect.min, egui::pos2(track_rect.left() - track_gap, rect.bottom()));
 
-    let label_response = ui.interact(label_rect, egui::Id::new("feature-overlay-label"), egui::Sense::click());
-    let switch_response = ui.interact(track_rect, egui::Id::new("feature-overlay-switch"), egui::Sense::click());
+    let label_response = ui.interact(label_rect, egui::Id::new((id, "label")), egui::Sense::click());
+    let switch_response = ui.interact(track_rect, egui::Id::new((id, "switch")), egui::Sense::click());
     if switch_response.clicked() {
         *value = !*value;
     }
 
-    let selection_t = ui.ctx().animate_bool_with_time(egui::Id::new("feature-overlay-selection"), selected, 0.22);
+    let selection_t = ui.ctx().animate_bool_with_time(egui::Id::new((id, "selection")), selected, 0.22);
     let text_color: Color32 = egui::lerp(egui::Rgba::from(MUTED)..=egui::Rgba::from(Color32::WHITE), selection_t).into();
     let border_color: Color32 =
         egui::lerp(egui::Rgba::from(BORDER)..=egui::Rgba::from(accent_alpha(accent, 0)), selection_t).into();
@@ -649,7 +653,7 @@ fn animated_overlay_button(
     painter.text(
         egui::pos2(rect.left() + 13.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        crate::FUNCTION_OVERLAY,
+        label,
         egui::FontId::proportional(14.0),
         text_color,
     );
@@ -663,8 +667,8 @@ fn animated_overlay_button(
         Stroke::new(1.0_f32, if selected { BORDER } else { accent_alpha(accent, 180) }),
     );
 
-    // Der weiße Schiebeknopf zeigt den tatsächlichen Ein-/Aus-Zustand des Overlays.
-    let knob_t = ui.ctx().animate_bool(egui::Id::new("overlay-enabled-knob"), *value);
+    // Der weiße Schiebeknopf zeigt den tatsächlichen Ein-/Aus-Zustand des Features.
+    let knob_t = ui.ctx().animate_bool(egui::Id::new((id, "knob")), *value);
     let knob_x = egui::lerp((track_rect.left() + 11.0)..=(track_rect.right() - 11.0), knob_t);
     painter.circle_filled(egui::pos2(knob_x, track_rect.center().y), 8.0, Color32::WHITE);
 
@@ -727,7 +731,7 @@ impl eframe::App for SettingsApp {
                 let mut items: Vec<(egui::Rect, bool)> = Vec::new();
 
                 let (clicked, rect, hovered) =
-                    animated_overlay_button(ui, &mut cfg.visible, overlay_selected, accent, button_width, 42.0);
+                    animated_feature_button(ui, "overlay", crate::FUNCTION_OVERLAY, &mut cfg.visible, overlay_selected, accent, button_width, 42.0);
                 items.push((rect, hovered));
                 if clicked {
                     self.feature = Feature::Overlay;
@@ -735,10 +739,19 @@ impl eframe::App for SettingsApp {
 
                 ui.add_space(6.0);
 
-                let r = nav_item(ui, "feature-coming-soon-selection", crate::FUNCTION_COMING_SOON, self.feature == Feature::ComingSoon, accent);
-                items.push((r.rect, r.hovered()));
-                if r.clicked() {
-                    self.feature = Feature::ComingSoon;
+                let (clicked, rect, hovered) = animated_feature_button(
+                    ui,
+                    "equalizer",
+                    crate::FUNCTION_EQUALIZER,
+                    &mut cfg.eq_enabled,
+                    self.feature == Feature::Equalizer,
+                    accent,
+                    button_width,
+                    42.0,
+                );
+                items.push((rect, hovered));
+                if clicked {
+                    self.feature = Feature::Equalizer;
                 }
                 ui.add_space(6.0);
                 let r = nav_item(ui, "feature-settings-selection", "Settings", self.feature == Feature::Settings, accent);
@@ -749,7 +762,7 @@ impl eframe::App for SettingsApp {
 
                 let sel = match self.feature {
                     Feature::Overlay => 0,
-                    Feature::ComingSoon => 1,
+                    Feature::Equalizer => 1,
                     Feature::Settings => 2,
                 };
                 let mut shapes = item_bases(&items);
@@ -771,12 +784,9 @@ impl eframe::App for SettingsApp {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         self.page_settings(ui, &mut cfg);
                     });
-                } else if self.feature == Feature::ComingSoon {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(ui.available_height() * 0.30);
-                        ui.label(RichText::new("404").strong().size(76.0).color(Color32::WHITE));
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("This Function is Coming Soon..").size(22.0).color(MUTED));
+                } else if self.feature == Feature::Equalizer {
+                    egui::ScrollArea::vertical().id_salt("equalizer-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                        self.eq.ui(ui, &mut cfg);
                     });
                 } else {
                     // Overlay-Funktion: Unterkategorien über die gemeinsame Nav-Bibliothek.
@@ -791,6 +801,9 @@ impl eframe::App for SettingsApp {
                     category_window(ui, "overlay", accent, &mut page, &categories);
                 }
             });
+
+        // Equalizer-Einstellungen an Equalizer APO weitergeben (auch wenn die Seite nicht offen ist).
+        self.eq.tick(&cfg);
 
         if cfg != orig {
             *self.shared.cfg.lock().unwrap() = cfg;

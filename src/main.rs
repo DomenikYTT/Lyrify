@@ -62,6 +62,13 @@ pub struct Config {
     pub hotkey_settings: String,
     /// Akzentfarbe fuer die gesamte Lyrify-Oberflaeche (Hex, z. B. #E0525B).
     pub ui_accent_color: String,
+    /// Equalizer: an/aus, 16 Band-Gains (dB), Bass Boost (0-100), Volume (dB), Virtualizer (0-100).
+    pub eq_enabled: bool,
+    pub eq_bands: [f32; 16],
+    pub eq_bass_boost: i32,
+    pub eq_volume_db: f32,
+    pub eq_virtualizer: i32,
+    pub eq_preset: String,
 }
 
 impl Default for Config {
@@ -117,6 +124,12 @@ impl Default for Config {
             hotkey_toggle: "f8".into(),
             hotkey_settings: "f9".into(),
             ui_accent_color: "#E0525B".into(),
+            eq_enabled: true,
+            eq_bands: [0.0; 16],
+            eq_bass_boost: 0,
+            eq_volume_db: 0.0,
+            eq_virtualizer: 0,
+            eq_preset: "Flat".into(),
         }
     }
 }
@@ -1685,6 +1698,7 @@ mod tests {
 #[allow(non_snake_case)]
 mod Overlay;
 mod navbar;
+mod equalizer;
 
 // Kein Konsolenfenster (wie pythonw.exe)
 
@@ -1699,7 +1713,7 @@ use std::time::Duration;
 /// Neue unabhängige Funktionen können hier ergänzt und anschließend als eigenes Modul
 /// mit eigener Config-Oberfläche eingebunden werden.
 pub const FUNCTION_OVERLAY: &str = "Overlay";
-pub const FUNCTION_COMING_SOON: &str = "Coming soon";
+pub const FUNCTION_EQUALIZER: &str = "Equalizer";
 pub const OVERLAY_CONFIG_CATEGORIES: &[&str] = &[
     "Text & Position",
     "Animations",
