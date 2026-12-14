@@ -68,6 +68,8 @@ pub struct Config {
     pub eq_bass_boost: i32,
     pub eq_volume_db: f32,
     pub eq_virtualizer: i32,
+    pub eq_8d_enabled: bool,
+    pub eq_8d_speed: f32,
     pub eq_preset: String,
 }
 
@@ -129,6 +131,8 @@ impl Default for Config {
             eq_bass_boost: 0,
             eq_volume_db: 0.0,
             eq_virtualizer: 0,
+            eq_8d_enabled: false,
+            eq_8d_speed: 0.35,
             eq_preset: "Flat".into(),
         }
     }
