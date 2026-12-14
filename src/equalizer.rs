@@ -347,18 +347,18 @@ fn write_stereo_wav(path: &Path, sample_rate: u32, mono: &[f32]) -> Result<(), S
 fn write_effect_impulses(dir: &Path, echo: i32, reverb: i32) -> Result<(), String> {
     for rate in IR_SAMPLE_RATES {
         if echo > 0 {
-            let len = (rate as usize * 1.05).max(1);
+            let len = ((rate as f32 * 1.05) as usize).max(1);
             let mut ir = vec![0.0_f32; len];
             ir[0] = 1.0;
             let wet = (echo as f32 / 100.0) * 0.48;
             for tap in 1..=4 {
                 let index = (rate as usize * 220 * tap / 1000).min(len - 1);
-                ir[index] += wet * 0.58_f32.powi(tap - 1);
+                ir[index] += wet * 0.58_f32.powi((tap - 1) as i32);
             }
             write_stereo_wav(&dir.join(format!("lyrify_echo_{rate}.wav")), rate, &ir)?;
         }
         if reverb > 0 {
-            let len = (rate as usize * 0.85).max(1);
+            let len = ((rate as f32 * 0.85) as usize).max(1);
             let mut ir = vec![0.0_f32; len];
             ir[0] = 1.0;
             let wet = (reverb as f32 / 100.0) * 0.34;
